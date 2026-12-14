@@ -3031,6 +3031,9 @@ int main(void)
     FAIL_IF(iopmp_get_entries_from_md(&iopmp, 2, rb_entries, 0, ENTRY_PER_MD + 1) != IOPMP_ERR_OUT_OF_BOUNDS);
     FAIL_IF(iopmp_set_entries_to_md(&iopmp, 2, entries, ENTRY_PER_MD, 1) != IOPMP_ERR_OUT_OF_BOUNDS);
     FAIL_IF(iopmp_get_entries_from_md(&iopmp, 2, rb_entries, ENTRY_PER_MD, 1) != IOPMP_ERR_OUT_OF_BOUNDS);
+    /* A range must not run past the end of the MD into MD(3) */
+    FAIL_IF(iopmp_set_entries_to_md(&iopmp, 2, entries, ENTRY_PER_MD - 1, 2) != IOPMP_ERR_OUT_OF_BOUNDS);
+    FAIL_IF(iopmp_get_entries_from_md(&iopmp, 2, rb_entries, ENTRY_PER_MD - 1, 2) != IOPMP_ERR_OUT_OF_BOUNDS);
     END_TEST();
 
     START_TEST("Clear a single entry");
