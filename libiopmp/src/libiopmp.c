@@ -2674,11 +2674,8 @@ enum iopmp_error iopmp_set_entries_to_md(IOPMP_t *iopmp, uint32_t mdidx,
     get_md_entry_association_nocheck(iopmp, mdidx, &md_entry_idx_start,
                                      &md_num_entry);
 
-    if (num_entry > md_num_entry) {
-        return IOPMP_ERR_OUT_OF_BOUNDS;
-    }
-
-    if (idx_start >= md_num_entry) {
+    if ((idx_start >= md_num_entry) ||
+        (num_entry > (md_num_entry - idx_start))) {
         return IOPMP_ERR_OUT_OF_BOUNDS;
     }
 
@@ -2729,11 +2726,8 @@ enum iopmp_error iopmp_get_entries_from_md(IOPMP_t *iopmp, uint32_t mdidx,
     get_md_entry_association_nocheck(iopmp, mdidx, &md_entry_idx_start,
                                      &md_num_entry);
 
-    if (num_entry > md_num_entry) {
-        return IOPMP_ERR_OUT_OF_BOUNDS;
-    }
-
-    if (idx_start >= md_num_entry) {
+    if ((idx_start >= md_num_entry) ||
+        (num_entry > (md_num_entry - idx_start))) {
         return IOPMP_ERR_OUT_OF_BOUNDS;
     }
 
