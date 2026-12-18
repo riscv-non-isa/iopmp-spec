@@ -426,6 +426,8 @@ static void write_err_cfg(IOPMP_t *iopmp, uint32_t mask, uint32_t val)
 
 static void detect_stall_function(IOPMP_t *iopmp)
 {
+    uint32_t mdstall_md, mdstallh, rridscp;
+
     /*
      * HWCFG2.stall_en indicates if the IOPMP implements stall-related features,
      * which are MDSTALL, MDSTALLH, and RRIDSCP registers.
@@ -433,6 +435,15 @@ static void detect_stall_function(IOPMP_t *iopmp)
     if (iopmp->stall_en == 1U) {
         /* Assume all MDs selectable; iopmp_probe_stall_by_md() narrows it */
         iopmp->stall_md_mask = GENMASK_64((iopmp->md_num - 1U), 0U);
+        /* Take over a stall that earlier software left without a resume */
+        mdstall_md = io_read32(iopmp->addr + IOPMP_MDSTALL_BASE);
+        mdstall_md = EXTRACT_FIELD(mdstall_md, IOPMP_MDSTALL_MD);
+        if (iopmp->md_num > 31U) {
+            mdstallh = io_read32(iopmp->addr + IOPMP_MDSTALLH_BASE);
+        } else {
+            mdstallh = 0U;
+        }
+        iopmp->is_stalling = ((mdstall_md != 0U) || (mdstallh != 0U)) ? 1U : 0U;
         /*
          * If RRIDSCP is not implemented, it always returns zero. One can test
          * if it is implemented by writing a zero and then reading it back. Any
@@ -440,10 +451,16 @@ static void detect_stall_function(IOPMP_t *iopmp)
          * in this case.
          */
         io_write32(iopmp->addr + IOPMP_RRIDSCP_BASE, 0);
-        if (io_read32(iopmp->addr + IOPMP_RRIDSCP_BASE) != 0U) {
+        rridscp = io_read32(iopmp->addr + IOPMP_RRIDSCP_BASE);
+        if (rridscp != 0U) {
             iopmp->support_stall_by_rrid = true;
         } else {
             iopmp->support_stall_by_rrid = false;
+        }
+        /* MDSTALL.exempt is write-only, so a stall of every RRID shows here */
+        if (EXTRACT_FIELD(rridscp, IOPMP_RRIDSCP_STAT) ==
+            IOPMP_RRIDSCP_STAT_STALLED) {
+            iopmp->is_stalling = 1U;
         }
     } else {
         iopmp->stall_md_mask = 0;
@@ -451,7 +468,7 @@ static void detect_stall_function(IOPMP_t *iopmp)
     }
 }
 
-enum iopmp_error detect_entry_addr_bits(IOPMP_t *iopmp)
+void detect_entry_addr_bits(IOPMP_t *iopmp)
 {
     uint64_t val = 0;
     uintptr_t entry;
@@ -487,25 +504,22 @@ enum iopmp_error detect_entry_addr_bits(IOPMP_t *iopmp)
         break;
     }
 
-    /* Every entry is locked or in use, so nothing can be probed. iopmp_ctzll()
-     * below is undefined for zero, and a zero entry_addr_bits would reject
-     * every address handed to iopmp_encode_entry() anyway */
+    /* Every entry is locked or in use, so leave both values unknown (0) */
     if (val == 0U) {
-        return IOPMP_ERR_NOT_AVAILABLE;
+        iopmp->entry_addr_bits = 0U;
+        iopmp->granularity = 0U;
+    } else {
+        iopmp->entry_addr_bits = val;
+
+        /*
+         * From Privileged Architecture Spec.:
+         * Software may determine the PMP granularity by writing zero to
+         * pmp0cfg, then writing all ones to pmpaddr0, then reading back
+         * pmpaddr0. If G is the index of the least significant bit set, the
+         * PMP granularity is 2^(G+2) bytes.
+         */
+        iopmp->granularity = (uint32_t)1U << ((uint32_t)iopmp_ctzll(val) + 2U);
     }
-
-    iopmp->entry_addr_bits = val;
-
-    /*
-     * From Privileged Architecture Spec.:
-     * Software may determine the PMP granularity by writing zero to pmp0cfg,
-     * then writing all ones to pmpaddr0, then reading back pmpaddr0. If G is
-     * the index of the least significant bit set, the PMP granularity is
-     * 2^(G+2) bytes.
-     */
-    iopmp->granularity = (uint32_t)1U << ((uint32_t)iopmp_ctzll(val) + 2U);
-
-    return IOPMP_OK;
 }
 
 /******************************************************************************/
@@ -617,8 +631,8 @@ static enum iopmp_error stall_by_mds_common(IOPMP_t *iopmp, uint64_t *mds,
     mdstall_md = (uint32_t)(mds_req & 0x7FFFFFFFU);  /* mds[30: 0] */
     mdstall = MAKE_FIELD_32(mdstall_md, IOPMP_MDSTALL_MD) |
               MAKE_FIELD_32(exempt, IOPMP_MDSTALL_EXEMPT);
-    /* Write MD_STALLH first then MD_STALL to take effect. */
-    if (mdstallh != 0U) {
+    /* Write MDSTALLH first, even with 0, as it holds any earlier value */
+    if (iopmp->md_num > 31U) {
         io_write32(iopmp->addr + IOPMP_MDSTALLH_BASE, mdstallh);
     }
     io_write32(iopmp->addr + IOPMP_MDSTALL_BASE, mdstall);
@@ -627,7 +641,7 @@ static enum iopmp_error stall_by_mds_common(IOPMP_t *iopmp, uint64_t *mds,
      * MDSTALL.md and MDSTALLH.mdh are WARL fields. Read them back to check the
      * values.
      */
-    if (mdstallh != 0U) {
+    if (iopmp->md_num > 31U) {
         rb_mdstallh = io_read32(iopmp->addr + IOPMP_MDSTALLH_BASE);
     } else {
         rb_mdstallh = 0;
@@ -748,10 +762,18 @@ void generic_lock_err_cfg(IOPMP_t *iopmp)
     write_err_cfg(iopmp, IOPMP_ERR_CFG_L_MASK, IOPMP_ERR_CFG_L_MASK);
 }
 
-void generic_set_global_intr(IOPMP_t *iopmp, bool enable)
+enum iopmp_error generic_set_global_intr(IOPMP_t *iopmp, bool *enable)
 {
+    uint32_t err_cfg;
+    bool enable_req = *enable;
+
     write_err_cfg(iopmp, IOPMP_ERR_CFG_IE_MASK,
-                  MAKE_FIELD_32(enable ? 1U : 0U, IOPMP_ERR_CFG_IE));
+                  MAKE_FIELD_32(enable_req ? 1U : 0U, IOPMP_ERR_CFG_IE));
+    /* ERR_CFG.ie is WARL. Read it back to check the value */
+    err_cfg = io_read32(iopmp->addr + IOPMP_ERR_CFG_BASE);
+    *enable = (EXTRACT_FIELD(err_cfg, IOPMP_ERR_CFG_IE) == 1U);
+
+    return (enable_req == *enable) ? IOPMP_OK : IOPMP_ERR_ILLEGAL_VALUE;
 }
 
 enum iopmp_error generic_set_global_err_resp(IOPMP_t *iopmp, bool *suppress)
@@ -1047,7 +1069,9 @@ enum iopmp_error srcmd_fmt_0_2_set_md_lock(IOPMP_t *iopmp, uint64_t *mds,
     /* Write MDLCKH first */
     if (mdlckh != 0U) {
         io_write32(iopmp->addr + IOPMP_MDLCKH_BASE, mdlckh);
-        /* MDLCKH.mdh is WARL. Read the value back to check */
+    }
+    /* MDLCKH.mdh is WARL and sticky. Read it back even if it was not written */
+    if (iopmp->md_num > 31U) {
         mdlckh = io_read32(iopmp->addr + IOPMP_MDLCKH_BASE);
     }
     /* Write MDLCK */
@@ -1285,7 +1309,6 @@ iopmp_drv_init_common(IOPMP_t *iopmp, uintptr_t addr,
     uint32_t data, hwcfg0, hwcfg3;
     uint8_t hwcfg3_srcmd_fmt, hwcfg3_mdcfg_fmt;
     bool hwcfg2_en, hwcfg3_en;
-    enum iopmp_error ret;
 
     /* Read HWCFG0 and HWCFG3 first to check srcmd_fmt and mdcfg_fmt */
     hwcfg0 = io_read32(addr + IOPMP_HWCFG0_BASE);
@@ -1389,6 +1412,7 @@ iopmp_drv_init_common(IOPMP_t *iopmp, uintptr_t addr,
     /* Record into local data structure */
     iopmp->err_cfg_lock = (uint8_t)EXTRACT_FIELD(data, IOPMP_ERR_CFG_L);
     iopmp->intr_enable = (uint8_t)EXTRACT_FIELD(data, IOPMP_ERR_CFG_IE);
+    iopmp->err_resp_suppress = (uint8_t)EXTRACT_FIELD(data, IOPMP_ERR_CFG_RS);
     iopmp->msi_sel = (uint8_t)EXTRACT_FIELD(data, IOPMP_ERR_CFG_MSI_SEL);
     iopmp->stall_violation_en =
         (uint8_t)EXTRACT_FIELD(data, IOPMP_ERR_CFG_STALL_VIO_EN);
@@ -1396,14 +1420,15 @@ iopmp_drv_init_common(IOPMP_t *iopmp, uintptr_t addr,
 
     /* Read ERR_MSIADDR and ERR_MSIADDRH */
     if (iopmp->msi_en == 1U) {
-        uint32_t msiaddr, msiaddrh = 0;
+        uint32_t msiaddr, msiaddrh;
         msiaddr = io_read32(iopmp->addr + IOPMP_ERR_MSIADDR_BASE);
         if (iopmp->addrh_en == 1U) {
             msiaddrh = io_read32(iopmp->addr + IOPMP_ERR_MSIADDRH_BASE);
+            iopmp->msiaddr64 = reg_pair_to_64(msiaddrh, msiaddr);
         } else {
-            msiaddr = msiaddr << 2; /* ERR_MSIADDR contains address[33:2] */
+            /* ERR_MSIADDR contains address[33:2], so shift in 64 bits */
+            iopmp->msiaddr64 = (uint64_t)msiaddr << 2;
         }
-        iopmp->msiaddr64 = (uint64_t)msiaddrh << 32 | msiaddr;
     }
 
     /* Read MDLCK(H) */
@@ -1444,10 +1469,7 @@ iopmp_drv_init_common(IOPMP_t *iopmp, uintptr_t addr,
     detect_stall_function(iopmp);
 
     /* Detect implemented bits of ENTRY_ADDR(H) */
-    ret = detect_entry_addr_bits(iopmp);
-    if (ret != IOPMP_OK) {
-        return ret;
-    }
+    detect_entry_addr_bits(iopmp);
 
     iopmp->init = true;
     return IOPMP_OK;

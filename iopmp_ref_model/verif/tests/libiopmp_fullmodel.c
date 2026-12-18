@@ -64,11 +64,12 @@ static enum iopmp_error libiopmp_setup(IOPMP_t *iopmp, iopmp_cfg_t *cfg)
  * set_global_intr is filled in, so every other operation has to fall back. */
 static int fake_set_global_intr_hits;
 
-static void fake_set_global_intr(IOPMP_t *iopmp, bool enable)
+static enum iopmp_error fake_set_global_intr(IOPMP_t *iopmp, bool *enable)
 {
     (void)iopmp;
     (void)enable;
     fake_set_global_intr_hits++;
+    return IOPMP_OK;
 }
 
 static int fake_invalidate_error_hits;
@@ -2375,6 +2376,26 @@ int main(void)
     cfg.addrh_en = true;
     END_TEST();)
 
+    START_TEST_IF(iopmp_dev.reg_file.hwcfg2.msi_en,
+                  "Init keeps bits 33:32 of the ERR_MSIADDR address",
+    uint64_t msiaddr64;
+    uint16_t msidata;
+    cfg.addrh_en = false;
+    FAIL_IF(libiopmp_setup(&iopmp, &cfg) != IOPMP_OK);
+    /* Earlier software left the MSI address 0x1_0000_0000 */
+    write_register(&iopmp_dev, ERR_MSIADDR_OFFSET, 0x40000000, 4);
+    FAIL_IF(iopmp_init(&iopmp, 0, cfg.srcmd_fmt, cfg.mdcfg_fmt,
+                       IOPMP_IMPID_NOT_SPECIFIED) != IOPMP_OK);
+    FAIL_IF(iopmp_get_msi_addr(&iopmp, &msiaddr64) != IOPMP_OK);
+    FAIL_IF(msiaddr64 != 0x100000000ULL);
+    /* A stale cache of 0 would skip this write */
+    msiaddr64 = 0;
+    FAIL_IF(iopmp_get_msi_data(&iopmp, &msidata) != IOPMP_OK);
+    FAIL_IF(iopmp_set_msi_info(&iopmp, &msiaddr64, &msidata) != IOPMP_OK);
+    FAIL_IF(read_register(&iopmp_dev, ERR_MSIADDR_OFFSET, 4) != 0);
+    cfg.addrh_en = true;
+    END_TEST();)
+
     START_TEST_IF(iopmp_dev.reg_file.hwcfg2.msi_en, "Test MSI Write error",
     uint64_t read_data;
     uint64_t msiaddr64;
@@ -2642,6 +2663,28 @@ int main(void)
     /* MD(63) does not exist */
     val_u64 = (uint64_t)1 << CFG_MD_NUM;
     FAIL_IF(iopmp_lock_md(&iopmp, &val_u64, false) != IOPMP_ERR_NOT_SUPPORTED);
+    END_TEST();
+
+    START_TEST("Lock a low MD after a high MD keeps the high MD locked");
+    FAIL_IF(libiopmp_setup(&iopmp, &cfg) != IOPMP_OK);
+    val_u64 = (uint64_t)1 << 35;
+    ret = iopmp_lock_md(&iopmp, &val_u64, false);
+    FAIL_IF(ret != IOPMP_OK);
+    /* No MD above 30 is requested, so MDLCKH is not written */
+    val_u64 = 0x4;
+    ret = iopmp_lock_md(&iopmp, &val_u64, true);
+    FAIL_IF(ret != IOPMP_OK);
+    FAIL_IF(val_u64 != (((uint64_t)1 << 35) | 0x4));
+    ret = iopmp_get_locked_md(&iopmp, &val_u64, &val_bool);
+    FAIL_IF(ret != IOPMP_OK);
+    FAIL_IF(val_u64 != (((uint64_t)1 << 35) | 0x4));
+    FAIL_IF(val_bool != true);
+    /* MD 35 is still locked, so asking for it again is a no-op */
+    val_u64 = (uint64_t)1 << 35;
+    FAIL_IF(iopmp_lock_md(&iopmp, &val_u64, true) != IOPMP_OK);
+    ret = iopmp_set_rrid_md_association(&iopmp, 2, (uint64_t)1 << 35, 0,
+                                        &val_u64, false);
+    FAIL_IF(ret != IOPMP_ERR_REG_IS_LOCKED);
     END_TEST();
 
     /**********************************************************************/
@@ -3007,6 +3050,16 @@ int main(void)
         FAIL_IF(iopmp_entry_get_addr(&rb_entries[i]) != iopmp_entry_get_addr(&entries[i]));
         FAIL_IF(iopmp_entry_get_cfg(&rb_entries[i]) != iopmp_entry_get_cfg(&entries[i]));
     }
+    /* A range that ends exactly at the end of the MD */
+    ret = iopmp_set_entries_to_md(&iopmp, 2, entries, ENTRY_PER_MD - 2, 2);
+    FAIL_IF(ret != IOPMP_OK);
+    memset(rb_entries, 0, sizeof(rb_entries));
+    ret = iopmp_get_entries_from_md(&iopmp, 2, rb_entries, ENTRY_PER_MD - 2, 2);
+    FAIL_IF(ret != IOPMP_OK);
+    for (int i = 0; i < 2; i++) {
+        FAIL_IF(iopmp_entry_get_addr(&rb_entries[i]) != iopmp_entry_get_addr(&entries[i]));
+        FAIL_IF(iopmp_entry_get_cfg(&rb_entries[i]) != iopmp_entry_get_cfg(&entries[i]));
+    }
     END_TEST();
 
     START_TEST("Write and read back a single entry through a MD");
@@ -3078,6 +3131,30 @@ int main(void)
     /* MD(2) owns no entry and starts at entry CFG_ENTRY_NUM */
     FAIL_IF(iopmp_clear_entries_in_md(&iopmp, 2) != IOPMP_OK);
     FAIL_IF(iopmp_clear_entries(&iopmp, CFG_ENTRY_NUM, 0) != IOPMP_OK);
+    END_TEST();
+
+    START_TEST("Count and clear a MD whose range extends past the entry array");
+    FAIL_IF(libiopmp_setup(&iopmp, &cfg) != IOPMP_OK);
+    {
+        uint32_t tops[3] = {CFG_ENTRY_NUM - 2, CFG_ENTRY_NUM + 2,
+                            CFG_ENTRY_NUM + 4};
+        FAIL_IF(libiopmp_setup_preinit_mdcfg(&iopmp, tops, 3) != IOPMP_OK);
+    }
+    /* MD(1) owns the last two entries and two indices beyond the array */
+    ret = iopmp_get_md_entry_association(&iopmp, 1, &val_u32, &val_u32_2);
+    FAIL_IF(ret != IOPMP_OK);
+    FAIL_IF(val_u32 != CFG_ENTRY_NUM - 2 || val_u32_2 != 2);
+    ret = iopmp_get_md_entry_association(&iopmp, 2, &val_u32, &val_u32_2);
+    FAIL_IF(ret != IOPMP_OK || val_u32_2 != 0);
+    FAIL_IF(iopmp_set_entries(&iopmp, entries, CFG_ENTRY_NUM - 2, 2) != IOPMP_OK);
+    FAIL_IF(iopmp_clear_entries_in_md(&iopmp, 1) != IOPMP_OK);
+    FAIL_IF(iopmp_get_entries(&iopmp, rb_entries, CFG_ENTRY_NUM - 2, 2) != IOPMP_OK);
+    for (int i = 0; i < 2; i++) {
+        FAIL_IF(iopmp_entry_get_addr(&rb_entries[i]) != 0);
+        FAIL_IF(iopmp_entry_get_cfg(&rb_entries[i]) != 0);
+    }
+    /* MD(2) lies wholly beyond the array, so there is nothing to clear */
+    FAIL_IF(iopmp_clear_entries_in_md(&iopmp, 2) != IOPMP_OK);
     END_TEST();
 
     START_TEST("Lock entries and reject later writes");
@@ -3242,6 +3319,22 @@ int main(void)
                                IOPMP_ENTRY_FIRST_TOR | IOPMP_ENTRY_R, 0, &num_encoded) != IOPMP_ERR_NOT_ALLOWED);
     END_TEST();
 
+    START_TEST("Encode entry with FORCE_OFF and a TOR flag");
+    FAIL_IF(iopmp_encode_entry(&iopmp, entries, 1, 0, 0x1800,
+                               IOPMP_ENTRY_FIRST_TOR | IOPMP_ENTRY_FORCE_OFF |
+                               IOPMP_ENTRY_R, 0, &num_encoded) != IOPMP_ERR_INVALID_PARAMETER);
+    FAIL_IF(iopmp_encode_entry(&iopmp, entries, 2, 0x1000, 0x1000,
+                               IOPMP_ENTRY_FORCE_TOR | IOPMP_ENTRY_FORCE_OFF |
+                               IOPMP_ENTRY_R, 0, &num_encoded) != IOPMP_ERR_INVALID_PARAMETER);
+    /* FIRST_TOR and FORCE_TOR together encode a NAPOT-able region as TOR entry 0 */
+    ret = iopmp_encode_entry(&iopmp, entries, 1, 0, 0x1000,
+                             IOPMP_ENTRY_FIRST_TOR | IOPMP_ENTRY_FORCE_TOR |
+                             IOPMP_ENTRY_R, 0, &num_encoded);
+    FAIL_IF(ret != IOPMP_OK || num_encoded != 1);
+    FAIL_IF(entries[0].cfg != (IOPMP_ENTRY_A_TOR | IOPMP_ENTRY_R));
+    FAIL_IF(entries[0].addr != (0x1000 >> 2));
+    END_TEST();
+
     START_TEST("Encode entry carrying the priority software flags");
     ret = iopmp_encode_entry(&iopmp, entries, 1, 0x1000, 0x1000,
                              IOPMP_ENTRY_R | IOPMP_ENTRY_PRIO, 0, &num_encoded);
@@ -3258,9 +3351,50 @@ int main(void)
     FAIL_IF(entries[1].prient_flag != IOPMP_PRIENT_PRIORITY);
     END_TEST();
 
+    START_TEST("Reject a TOR region whose top cannot be encoded");
+    /* Without ENTRY_ADDRH, ENTRY_ADDR holds tops up to 0x3FFFFFFFC only */
+    cfg.addrh_en = false;
+    FAIL_IF(libiopmp_setup(&iopmp, &cfg) != IOPMP_OK);
+    ret = iopmp_encode_entry(&iopmp, entries, 2, 0x3FFFFD000ULL, 0x2FFC,
+                             IOPMP_ENTRY_R, 0, &num_encoded);
+    FAIL_IF(ret != IOPMP_OK || num_encoded != 2);
+    FAIL_IF(entries[1].addr != 0xFFFFFFFFULL);
+    FAIL_IF(iopmp_encode_entry(&iopmp, entries, 2, 0x3FFFFD000ULL, 0x3000,
+                               IOPMP_ENTRY_R, 0, &num_encoded) != IOPMP_ERR_OUT_OF_BOUNDS);
+    FAIL_IF(iopmp_encode_entry(&iopmp, entries, 2, 0x3FFFFF000ULL, 0x1000,
+                               IOPMP_ENTRY_FORCE_TOR | IOPMP_ENTRY_R, 0, &num_encoded) != IOPMP_ERR_OUT_OF_BOUNDS);
+    FAIL_IF(iopmp_encode_entry(&iopmp, entries, 1, 0, 0x400000000ULL,
+                               IOPMP_ENTRY_FIRST_TOR | IOPMP_ENTRY_FORCE_TOR |
+                               IOPMP_ENTRY_R, 0, &num_encoded) != IOPMP_ERR_OUT_OF_BOUNDS);
+    /* With ENTRY_ADDRH, the same top fits, and so does a top of 2^64 */
+    cfg.addrh_en = true;
+    FAIL_IF(libiopmp_setup(&iopmp, &cfg) != IOPMP_OK);
+    ret = iopmp_encode_entry(&iopmp, entries, 2, 0x3FFFFF000ULL, 0x1000,
+                             IOPMP_ENTRY_FORCE_TOR | IOPMP_ENTRY_R, 0, &num_encoded);
+    FAIL_IF(ret != IOPMP_OK || num_encoded != 2);
+    FAIL_IF(entries[1].addr != (0x400000000ULL >> 2));
+    ret = iopmp_encode_entry(&iopmp, entries, 2, 0xFFFFFFFFFFFFD000ULL, 0x3000,
+                             IOPMP_ENTRY_R, 0, &num_encoded);
+    FAIL_IF(ret != IOPMP_OK || num_encoded != 2);
+    FAIL_IF(entries[1].addr != ((uint64_t)1 << 62));
+    /* A top past 2^64 never fits */
+    FAIL_IF(iopmp_encode_entry(&iopmp, entries, 2, 0xFFFFFFFFFFFFF000ULL, 0x2000,
+                               IOPMP_ENTRY_R, 0, &num_encoded) != IOPMP_ERR_OUT_OF_BOUNDS);
+    END_TEST();
+
     /**********************************************************************/
     /* ERR_CFG and the error capture record                               */
     /**********************************************************************/
+    START_TEST("Report a hardwired ERR_CFG.ie that ignores the write");
+    FAIL_IF(libiopmp_setup(&iopmp, &cfg) != IOPMP_OK);
+    /* Lock ERR_CFG behind libiopmp's back, as if ie were hardwired to 0 */
+    write_register(&iopmp_dev, ERR_CFG_OFFSET,
+                   read_register(&iopmp_dev, ERR_CFG_OFFSET, 4) | 0x1, 4); /* l = 1 */
+    FAIL_IF(iopmp_set_global_intr(&iopmp, true) != IOPMP_ERR_ILLEGAL_VALUE);
+    FAIL_IF((read_register(&iopmp_dev, ERR_CFG_OFFSET, 4) & 0x2) != 0);    /* ie */
+    FAIL_IF(iopmp_get_global_intr(&iopmp) != false);
+    END_TEST();
+
     START_TEST("Program every ERR_CFG field and read it back");
     FAIL_IF(libiopmp_setup(&iopmp, &cfg) != IOPMP_OK);
     FAIL_IF(iopmp_set_global_intr(&iopmp, true) != IOPMP_OK);
@@ -3544,6 +3678,29 @@ int main(void)
     FAIL_IF(iopmp_resume_transactions(&iopmp, false) != IOPMP_ERR_NOT_ALLOWED);
     END_TEST();
 
+    START_TEST("Refuse to change stall_violation_en while stalling");
+    FAIL_IF(libiopmp_setup(&iopmp, &cfg) != IOPMP_OK);
+    val_bool = true;
+    FAIL_IF(iopmp_set_stall_violation_en(&iopmp, &val_bool) != IOPMP_OK);
+    val_u64 = 0x8;
+    ret = iopmp_stall_transactions_by_mds(&iopmp, &val_u64, false, true);
+    FAIL_IF(ret != IOPMP_OK);
+    val_bool = false;
+    ret = iopmp_set_stall_violation_en(&iopmp, &val_bool);
+    FAIL_IF(ret != IOPMP_ERR_NOT_ALLOWED);
+    /* ERR_CFG.stall_violation_en is bit 4 */
+    FAIL_IF((read_register(&iopmp_dev, ERR_CFG_OFFSET, 4) & 0x10) == 0);
+    FAIL_IF(iopmp_get_stall_violation_en(&iopmp) != true);
+    /* Asking for the current value writes nothing */
+    val_bool = true;
+    FAIL_IF(iopmp_set_stall_violation_en(&iopmp, &val_bool) != IOPMP_OK);
+    FAIL_IF(iopmp_resume_transactions(&iopmp, true) != IOPMP_OK);
+    val_bool = false;
+    FAIL_IF(iopmp_set_stall_violation_en(&iopmp, &val_bool) != IOPMP_OK);
+    FAIL_IF((read_register(&iopmp_dev, ERR_CFG_OFFSET, 4) & 0x10) != 0);
+    FAIL_IF(iopmp_get_stall_violation_en(&iopmp) != false);
+    END_TEST();
+
     START_TEST("Probe which MDs MDSTALL can select");
     FAIL_IF(libiopmp_setup(&iopmp, &cfg) != IOPMP_OK);
     ret = iopmp_probe_stall_by_md(&iopmp, &val_u64);
@@ -3620,6 +3777,47 @@ int main(void)
     FAIL_IF(ret != IOPMP_OK);
     FAIL_IF(val_bool != true);
     FAIL_IF(iopmp_resume_transactions(&iopmp, false) != IOPMP_OK);
+    END_TEST();
+
+    START_TEST("Take over a stall left in MDSTALL at initialization");
+    FAIL_IF(libiopmp_setup(&iopmp, &cfg) != IOPMP_OK);
+    /* Earlier software selected MD 3 and did not resume */
+    write_register(&iopmp_dev, MDSTALL_OFFSET, 0x8 << 1, 4);
+    FAIL_IF(iopmp_init(&iopmp, 0, cfg.srcmd_fmt, cfg.mdcfg_fmt,
+                       IOPMP_IMPID_NOT_SPECIFIED) != IOPMP_OK);
+    val_bool = false;
+    ret = iopmp_transactions_are_stalled(&iopmp, false, &val_bool);
+    FAIL_IF(ret != IOPMP_OK);
+    FAIL_IF(val_bool != true);
+    val_u64 = 0x1;
+    ret = iopmp_stall_transactions_by_mds(&iopmp, &val_u64, false, false);
+    FAIL_IF(ret != IOPMP_ERR_NOT_ALLOWED);
+    FAIL_IF(read_register(&iopmp_dev, MDSTALL_OFFSET, 4) != (0x8 << 1));
+    FAIL_IF(iopmp_resume_transactions(&iopmp, true) != IOPMP_OK);
+    FAIL_IF(read_register(&iopmp_dev, MDSTALL_OFFSET, 4) != 0);
+    END_TEST();
+
+    START_TEST("Take over a stall left in MDSTALLH at initialization");
+    FAIL_IF(libiopmp_setup(&iopmp, &cfg) != IOPMP_OK);
+    /* Earlier software selected MD 40 only, so MDSTALL.md stays zero */
+    write_register(&iopmp_dev, MDSTALLH_OFFSET, 1U << (40 - 31), 4);
+    write_register(&iopmp_dev, MDSTALL_OFFSET, 0, 4);
+    FAIL_IF(iopmp_init(&iopmp, 0, cfg.srcmd_fmt, cfg.mdcfg_fmt,
+                       IOPMP_IMPID_NOT_SPECIFIED) != IOPMP_OK);
+    FAIL_IF(iopmp_resume_transactions(&iopmp, true) != IOPMP_OK);
+    FAIL_IF(read_register(&iopmp_dev, MDSTALLH_OFFSET, 4) != 0);
+    END_TEST();
+
+    START_TEST("Take over a stall of every RRID left at initialization");
+    FAIL_IF(libiopmp_setup(&iopmp, &cfg) != IOPMP_OK);
+    /* exempt=1 with no MD selected stalls every RRID, yet MDSTALL reads 0 */
+    write_register(&iopmp_dev, MDSTALL_OFFSET, 0x1, 4);
+    FAIL_IF(read_register(&iopmp_dev, MDSTALL_OFFSET, 4) != 0);
+    FAIL_IF(iopmp_dev.rrid_stall[5] != 1);
+    FAIL_IF(iopmp_init(&iopmp, 0, cfg.srcmd_fmt, cfg.mdcfg_fmt,
+                       IOPMP_IMPID_NOT_SPECIFIED) != IOPMP_OK);
+    FAIL_IF(iopmp_resume_transactions(&iopmp, true) != IOPMP_OK);
+    FAIL_IF(iopmp_dev.rrid_stall[5] != 0);
     END_TEST();
 
     START_TEST("Stall a MD above 31 so that MDSTALLH is used");
@@ -3779,7 +3977,7 @@ int main(void)
     FAIL_IF(val_u32 != iopmp_dev.granularity);
     END_TEST();
 
-    START_TEST("Initialization fails when no entry is free to probe");
+    START_TEST("Initialize when every unlocked entry is in use");
     /* A small entry array so that every entry can be occupied */
     cfg.entry_num = 8;
     cfg.prio_entry = 4;
@@ -3789,13 +3987,37 @@ int main(void)
     FAIL_IF(ret != IOPMP_OK || num_encoded != 1);
     for (uint32_t i = 0; i < 8; i++)
         FAIL_IF(iopmp_set_entry(&iopmp, entries, i) != IOPMP_OK);
-    /* Nothing is left to probe, so libiopmp must report it rather than
-     * computing a granularity out of a zero ENTRY_ADDR read-back */
+    /* Nothing is left to probe, but the instance still comes up */
     FAIL_IF(iopmp_init(&iopmp, 0, IOPMP_SRCMD_FMT_0, IOPMP_MDCFG_FMT_0,
-                       IOPMP_IMPID_NOT_SPECIFIED) != IOPMP_ERR_NOT_AVAILABLE);
-    FAIL_IF(iopmp_is_initialized(&iopmp) != false);
+                       IOPMP_IMPID_NOT_SPECIFIED) != IOPMP_OK);
+    FAIL_IF(iopmp_is_initialized(&iopmp) != true);
+    FAIL_IF(iopmp_get_granularity(&iopmp) != 0);
+    ret = iopmp_encode_entry(&iopmp, entries, 1, 0x1000, 0x1000,
+                             IOPMP_ENTRY_RW, 0, &num_encoded);
+    FAIL_IF(ret != IOPMP_ERR_NOT_AVAILABLE);
+    /* Freeing an entry and initializing again recovers the granularity */
+    FAIL_IF(iopmp_clear_entries(&iopmp, 7, 1) != IOPMP_OK);
+    FAIL_IF(iopmp_init(&iopmp, 0, IOPMP_SRCMD_FMT_0, IOPMP_MDCFG_FMT_0,
+                       IOPMP_IMPID_NOT_SPECIFIED) != IOPMP_OK);
+    FAIL_IF(iopmp_get_granularity(&iopmp) != iopmp_dev.granularity);
     cfg.entry_num = CFG_ENTRY_NUM;
     cfg.prio_entry = 16;
+    END_TEST();
+
+    START_TEST("Initialize when ENTRYLCK.f prelocks every entry");
+    FAIL_IF(reset_iopmp(&iopmp_dev, &cfg) != 0);
+    /* A legal prelocked reset value: f >= entry_num locks every entry */
+    iopmp_dev.reg_file.entrylck.f = CFG_ENTRY_NUM;
+    iopmp_dev.reg_file.entrylck.l = 1;
+    memset(&iopmp, 0, sizeof(iopmp));
+    FAIL_IF(iopmp_init(&iopmp, 0, IOPMP_SRCMD_FMT_0, IOPMP_MDCFG_FMT_0,
+                       IOPMP_IMPID_NOT_SPECIFIED) != IOPMP_OK);
+    FAIL_IF(iopmp_is_initialized(&iopmp) != true);
+    FAIL_IF(iopmp_is_entrylck_locked(&iopmp) != true);
+    FAIL_IF(iopmp_get_granularity(&iopmp) != 0);
+    ret = iopmp_encode_entry(&iopmp, entries, 1, 0x1000, 0x1000,
+                             IOPMP_ENTRY_RW, 0, &num_encoded);
+    FAIL_IF(ret != IOPMP_ERR_NOT_AVAILABLE);
     END_TEST();
 
     START_TEST("Initialize with a model no compiled-in driver claims");

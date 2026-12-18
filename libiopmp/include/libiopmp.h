@@ -673,7 +673,8 @@ static inline uintptr_t iopmp_get_base_addr_entry_array(IOPMP_t *iopmp)
  *
  * \param[in] iopmp             The IOPMP instance to be got
  *
- * \return The granularity of the IOPMP
+ * \return The granularity of the IOPMP, or 0 if iopmp_init() found every entry
+ *         locked or in use and could not probe it
  */
 static inline uint32_t iopmp_get_granularity(IOPMP_t *iopmp)
 {
@@ -1205,6 +1206,11 @@ static inline uint32_t iopmp_entry_get_cfg(IOPMP_Entry_t *entry)
  *
  * \retval IOPMP_OK if successes
  * \retval IOPMP_ERR_NOT_SUPPORTED if some features are not supported
+ *
+ * \note A stall that earlier software left without a resume is taken over
+ *       only if MDSTALL.md, MDSTALLH.mdh, or the RRIDSCP state of RRID 0
+ *       shows it. Resume any other stall, such as one with MDSTALL.exempt=1
+ *       and no MD selected on an IOPMP without RRIDSCP, before this call
  */
 enum iopmp_error iopmp_init(IOPMP_t *iopmp, uintptr_t addr, uint8_t srcmd_fmt,
                             uint8_t mdcfg_fmt, uint32_t impid);
@@ -1606,6 +1612,8 @@ enum iopmp_error iopmp_lock_err_cfg(IOPMP_t *iopmp);
  *
  * \retval IOPMP_OK if successes
  * \retval IOPMP_ERR_REG_IS_LOCKED if ERR_CFG register is locked
+ * \retval IOPMP_ERR_ILLEGAL_VALUE if the written \p enable does not match the
+ *         actual value. iopmp_get_global_intr() returns the actual value
  */
 enum iopmp_error iopmp_set_global_intr(IOPMP_t *iopmp, bool enable);
 
@@ -1717,6 +1725,9 @@ enum iopmp_error iopmp_get_and_clear_msi_werr(IOPMP_t *iopmp, bool *msi_werr);
  * \retval IOPMP_ERR_NOT_SUPPORTED if \p iopmp does not support stall
  * \retval IOPMP_ERR_INVALID_PARAMETER if given \p enable is NULL
  * \retval IOPMP_ERR_ILLEGAL_VALUE if \p enable can't be written into \p iopmp
+ * \retval IOPMP_ERR_NOT_ALLOWED if \p iopmp is stalling transactions, that is,
+ *         after iopmp_stall_transactions_by_mds() and before
+ *         iopmp_resume_transactions()
  */
 enum iopmp_error iopmp_set_stall_violation_en(IOPMP_t *iopmp, bool *enable);
 
@@ -2141,7 +2152,8 @@ enum iopmp_error iopmp_sps_get_rrid_md_rwx(IOPMP_t *iopmp, uint32_t rrid,
  * \param[in] mdidx             The index of target MD
  * \param[out] entry_idx_start  The pointer to an integer to return start index
  * \param[out] num_entry        The pointer to an integer to return number of
- *                              entry
+ *                              entry. Indices beyond HWCFG1.entry_num are not
+ *                              counted
  *
  * \retval IOPMP_OK if successes
  * \retval IOPMP_ERR_OUT_OF_BOUNDS if given \p mdidx is out of bounds
@@ -2310,7 +2322,14 @@ enum iopmp_error iopmp_set_md_entry_num(IOPMP_t *iopmp, uint32_t *md_entry_num);
  * \retval IOPMP_OK if the memory region is encoded
  * \retval IOPMP_ERR_INVALID_PARAMETER if given \p entries or \p num_encoded
  *         is NULL or \p num_entry is 0 or \p size is 0 or \p addr or \p size
- *         is not aligned to IOPMP granularity
+ *         is not aligned to IOPMP granularity; or \p flags include
+ *         IOPMP_ENTRY_FORCE_OFF with IOPMP_ENTRY_FIRST_TOR or
+ *         IOPMP_ENTRY_FORCE_TOR
+ * \retval IOPMP_ERR_OUT_OF_BOUNDS if \p addr, or the top (\p addr + \p size) of
+ *         a TOR region, cannot be held in ENTRY_ADDR(H), or the top is above
+ *         2^64
+ * \retval IOPMP_ERR_NOT_AVAILABLE if the granularity is unknown, see
+ *         iopmp_get_granularity()
  * \retval IOPMP_ERR_NOT_SUPPORTED if memory region should be encoded as TOR
  *         entry, but \p iopmp does not support TOR entry; or \p flags contain
  *         unsupported hardware features such as per-entry interrupt/error
@@ -2379,10 +2398,12 @@ enum iopmp_error iopmp_encode_entry(IOPMP_t *iopmp, struct iopmp_entry *entries,
  *       SRCMD_PERM(H); iopmp_set_entries() writes the entry alone and leaves
  *       SRCMD_PERM(H) to iopmp_set_md_permission()
  * \note Nothing is written unless the whole range passes every check both
- *       halves make, so a refused call leaves SRCMD_PERM(H) untouched. The
- *       permissions go through the same path as
+ *       halves make, so a call refused by a check leaves SRCMD_PERM(H)
+ *       untouched. The permissions go through the same path as
  *       iopmp_set_md_permission_multi(), so a driver overriding that reaches
  *       them here too
+ * \note On IOPMP_ERR_ILLEGAL_VALUE the range may be partly written, but no MD
+ *       is granted a new permission before its entry is written
  */
 enum iopmp_error iopmp_set_entries_with_md_permission(
     IOPMP_t *iopmp, const struct iopmp_entry *entry_array,

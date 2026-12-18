@@ -772,6 +772,9 @@ enum iopmp_error iopmp_lock_err_cfg(IOPMP_t *iopmp)
 
 enum iopmp_error iopmp_set_global_intr(IOPMP_t *iopmp, bool enable)
 {
+    enum iopmp_error ret = IOPMP_OK;
+    bool enable_hw = enable;
+
     iopmp_assert(iopmp_is_initialized(iopmp));
 
     /* Already enabled or disabled? */
@@ -784,17 +787,17 @@ enum iopmp_error iopmp_set_global_intr(IOPMP_t *iopmp, bool enable)
         return IOPMP_ERR_REG_IS_LOCKED;
     }
 
-    /* ERR_CFG.ie is mandatory RW bit */
+    /* ERR_CFG.ie is WARL */
 
     if ((iopmp->ops_override != NULL) &&
         (iopmp->ops_override->set_global_intr != NULL)) {
-        iopmp->ops_override->set_global_intr(iopmp, enable);
+        ret = iopmp->ops_override->set_global_intr(iopmp, &enable_hw);
     } else {
-        generic_set_global_intr(iopmp, enable);
+        ret = generic_set_global_intr(iopmp, &enable_hw);
     }
-    iopmp->intr_enable = enable ? 1U : 0U;    /* update local cache */
+    iopmp->intr_enable = enable_hw ? 1U : 0U;   /* update local cache */
 
-    return IOPMP_OK;
+    return ret;
 }
 
 enum iopmp_error iopmp_set_global_err_resp(IOPMP_t *iopmp, bool *suppress)
@@ -1008,6 +1011,11 @@ enum iopmp_error iopmp_set_stall_violation_en(IOPMP_t *iopmp, bool *enable)
     /* Already locked? */
     if (iopmp->err_cfg_lock == 1U) {
         return IOPMP_ERR_REG_IS_LOCKED;
+    }
+
+    /* Updating stall_violation_en during Steps 1 to 3 is undefined */
+    if (iopmp->is_stalling == 1U) {
+        return IOPMP_ERR_NOT_ALLOWED;
     }
 
     /* If HWCFG2.stall_en=1, this operation is mandatory */
@@ -1825,6 +1833,10 @@ static inline void get_md_entry_association_nocheck(IOPMP_t *iopmp,
 
     md_entry_base = get_md_entry_base(iopmp, mdidx);
     get_md_entry_top(iopmp, mdidx, &md_entry_top);
+    /* Indices beyond the entry array select no entry */
+    if (md_entry_top > iopmp->entry_num) {
+        md_entry_top = iopmp->entry_num;
+    }
 
     *entry_idx_start = md_entry_base;
     /* A top at or below the base leaves MD(mdidx) empty */
@@ -2314,7 +2326,7 @@ static uint32_t encode_entry_tor(struct iopmp_entry *entries,
     entry_cfg0 = entry_cfg1 = hw_flags;
     if ((sw_flags & IOPMP_ENTRY_FIRST_TOR) != 0U) {
         entry_cfg0 |= IOPMP_ENTRY_A_TOR;
-        entry_addr0 = (addr + size) >> IOPMP_ADDR_SHIFT;
+        entry_addr0 = (addr >> IOPMP_ADDR_SHIFT) + (size >> IOPMP_ADDR_SHIFT);
 
         entries[0].cfg  = entry_cfg0;
         entries[0].addr = entry_addr0;
@@ -2331,7 +2343,7 @@ static uint32_t encode_entry_tor(struct iopmp_entry *entries,
     entry_cfg1 |= ((sw_flags & IOPMP_ENTRY_FORCE_OFF) != 0U) ?
                   IOPMP_ENTRY_A_OFF : IOPMP_ENTRY_A_TOR;
     entry_addr0 = addr >> IOPMP_ADDR_SHIFT;
-    entry_addr1 = (addr + size) >> IOPMP_ADDR_SHIFT;
+    entry_addr1 = (addr >> IOPMP_ADDR_SHIFT) + (size >> IOPMP_ADDR_SHIFT);
 
     entries[0].cfg  = entry_cfg0;
     entries[0].addr = entry_addr0;
@@ -2399,6 +2411,7 @@ enum iopmp_error iopmp_encode_entry(IOPMP_t *iopmp, struct iopmp_entry *entries,
                                     uint32_t *num_encoded)
 {
     uint32_t hw_flags, sw_flags;
+    uint64_t top;
 
     iopmp_assert(iopmp_is_initialized(iopmp));
 
@@ -2408,6 +2421,10 @@ enum iopmp_error iopmp_encode_entry(IOPMP_t *iopmp, struct iopmp_entry *entries,
 
     if (size == 0U) {
         return IOPMP_ERR_INVALID_PARAMETER;
+    }
+
+    if (iopmp->granularity == 0U) {
+        return IOPMP_ERR_NOT_AVAILABLE;
     }
 
     if ((IS_ALIGNED(addr, (uint64_t)iopmp->granularity) == 0U) ||
@@ -2429,6 +2446,11 @@ enum iopmp_error iopmp_encode_entry(IOPMP_t *iopmp, struct iopmp_entry *entries,
         return IOPMP_ERR_NOT_SUPPORTED;
     }
 
+    if (((sw_flags & IOPMP_ENTRY_FORCE_OFF) != 0U) &&
+        ((sw_flags & (IOPMP_ENTRY_FIRST_TOR | IOPMP_ENTRY_FORCE_TOR)) != 0U)) {
+        return IOPMP_ERR_INVALID_PARAMETER;
+    }
+
     /* NA4 or NAPOT region */
     if (is_napot(addr, size) && ((sw_flags & IOPMP_ENTRY_FORCE_TOR) == 0U)) {
         *num_encoded = encode_entry_pow2(entries, addr, size, hw_flags,
@@ -2448,6 +2470,13 @@ enum iopmp_error iopmp_encode_entry(IOPMP_t *iopmp, struct iopmp_entry *entries,
     /* The lower bound of TOR entry 0 must be 0 */
     if ((((sw_flags & IOPMP_ENTRY_FIRST_TOR) != 0U)) && (addr != 0U)) {
         return IOPMP_ERR_NOT_ALLOWED;
+    }
+
+    /* The TOR top may be 2^64 at most, and must fit in ENTRY_ADDR(H) */
+    top = (addr >> IOPMP_ADDR_SHIFT) + (size >> IOPMP_ADDR_SHIFT);
+    if ((top > ((uint64_t)1 << (64U - IOPMP_ADDR_SHIFT))) ||
+        (top > iopmp->entry_addr_bits)) {
+        return IOPMP_ERR_OUT_OF_BOUNDS;
     }
 
     *num_encoded = encode_entry_tor(entries, addr, size, hw_flags, sw_flags,
@@ -2643,6 +2672,27 @@ enum iopmp_error iopmp_set_entries_with_md_permission(
         return IOPMP_ERR_REG_IS_LOCKED;
     }
 
+    /*
+     * SRCMD_PERM(H) is WARL, so any write may fail. Revoke what the new value
+     * lacks, write the entries, then grant, so that a new permission never
+     * applies to an old region
+     */
+    for (uint32_t i = 0; i < num_entry; i++) {
+        IOPMP_SRCMD_PERM_CFG_t cfg;
+
+        IOPMP_SRCMD_PERM_CFG_SET_DIRECT(&cfg, ~entry_array[i].private_data,
+                                        0U);
+        ret = set_md_permission_multi_nocheck(iopmp, idx_start + i, &cfg);
+        if (ret != IOPMP_OK) {
+            return ret;
+        }
+    }
+
+    ret = set_entries_nocheck(iopmp, entry_array, idx_start, num_entry);
+    if (ret != IOPMP_OK) {
+        return ret;
+    }
+
     for (uint32_t i = 0; i < num_entry; i++) {
         IOPMP_SRCMD_PERM_CFG_t cfg;
 
@@ -2654,7 +2704,7 @@ enum iopmp_error iopmp_set_entries_with_md_permission(
         }
     }
 
-    return set_entries_nocheck(iopmp, entry_array, idx_start, num_entry);
+    return IOPMP_OK;
 }
 
 enum iopmp_error iopmp_set_entries_to_md(IOPMP_t *iopmp, uint32_t mdidx,
